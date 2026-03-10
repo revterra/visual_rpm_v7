@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
 RPM Meter with GUI - Measures rotational speed by detecting black tape on a rotor
-Uses OpenCV with GStreamer backend
+Uses Aravis for FLIR Blackfly S USB3 Vision camera control and streaming
 """
 
 import numpy as np
 import cv2
 import time
 from collections import deque
+
+import gi
+gi.require_version('Aravis', '0.8')
+from gi.repository import Aravis
 
 
 class RPMMeterGUI:
@@ -26,6 +30,7 @@ class RPMMeterGUI:
         self.in_dark_region = False
         self.threshold = 100
         self.brightness = 0
+        self.exposure_us = 16667  # microseconds (16.67ms = 60Hz sync)
 
         # ROI (will be updated after capture starts with actual dimensions)
         self.roi_x = 620
@@ -34,48 +39,87 @@ class RPMMeterGUI:
         self.roi_h = 100
 
         self.frame_count = 0
-        self.cap = None
+        self.camera_fps = 0.0
+        self.arv_device = None  # Aravis device handle for direct register access
         self.fps_time = time.perf_counter()
         self.fps = 0.0
-        self.display_every_n = 2  # Only display every Nth frame (120/2 = 60 FPS display)
+        self.display_every_n = 10  # Display every Nth frame, process all for RPM
+
+    def set_exposure(self, exposure_us):
+        """Change camera exposure time in microseconds via Aravis GI bindings."""
+        self.exposure_us = exposure_us
+        if self.arv_device is not None:
+            try:
+                self.arv_device.set_float_feature_value("ExposureTime", float(exposure_us))
+                # Read back the resulting max frame rate
+                try:
+                    fps = self.arv_device.get_float_feature_value("AcquisitionFrameRate")
+                    self.camera_fps = fps
+                except Exception:
+                    pass
+            except Exception as e:
+                print(f"Aravis set_exposure error: {e}")
 
     def start_capture(self):
-        # Set camera exposure for 120 FPS (8.33ms syncs with 60Hz lighting)
-        import subprocess
-        subprocess.run([
-            'arv-tool-0.8', f'--name={self.camera_name}',
-            'control', 'ExposureAuto=Off', 'ExposureTime=8333'
-        ], capture_output=True)
+        # Open Aravis camera — single handle for both control and streaming
+        self.arv_camera = Aravis.Camera.new(self.camera_name)
+        self.arv_device = self.arv_camera.get_device()
+        print(f"Aravis camera connected: {self.camera_name}")
 
-        # GStreamer pipeline - capture at full resolution, process for speed
-        # Use GRAY8 format for faster processing (we only need brightness for detection)
-        pipeline = (
-            f'aravissrc camera-name="{self.camera_name}" ! '
-            'video/x-bayer,format=rggb ! '
-            'bayer2rgb ! '
-            'videoconvert ! '
-            'video/x-raw,format=BGR ! '
-            'appsink drop=true sync=false max-buffers=2'
-        )
+        # Configure camera — 75% of previous 720x540 = 540x404
+        self.arv_camera.set_pixel_format(Aravis.PIXEL_FORMAT_MONO_8)
+        # Reset offsets before changing size
+        self.arv_device.set_integer_feature_value("OffsetX", 0)
+        self.arv_device.set_integer_feature_value("OffsetY", 0)
+        self.arv_device.set_integer_feature_value("Width", 540)
+        self.arv_device.set_integer_feature_value("Height", 404)
+        # Center on sensor
+        self.arv_device.set_integer_feature_value("OffsetX", 268)  # (1080-540)/2 rounded to mult of 4
+        self.arv_device.set_integer_feature_value("OffsetY", 202)  # (810-404)/2 rounded to mult of 2
+        self.arv_device.set_string_feature_value("ExposureAuto", "Off")
+        self.arv_device.set_float_feature_value("ExposureTime", float(self.exposure_us))
 
-        self.cap = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
+        # Set frame rate to maximum
+        try:
+            self.arv_device.set_boolean_feature_value("AcquisitionFrameRateEnable", True)
+            self.arv_device.set_float_feature_value("AcquisitionFrameRate", 120.0)
+            max_fps = self.arv_device.get_float_feature_value("AcquisitionFrameRate")
+            print(f"Camera configured: 720x540 Mono8, ExposureTime={self.exposure_us}us, FPS={max_fps:.1f}")
+        except Exception:
+            print(f"Camera configured: 720x540 Mono8, ExposureTime={self.exposure_us}us")
 
-        if not self.cap.isOpened():
-            raise RuntimeError("Failed to open camera with GStreamer pipeline")
+        # Create stream with minimal buffers to reduce lag
+        self.stream = self.arv_camera.create_stream(None, None)
+        payload = self.arv_camera.get_payload()
+        for _ in range(5):
+            self.stream.push_buffer(Aravis.Buffer.new_allocate(payload))
 
-        # Get actual frame dimensions
-        ret, frame = self.cap.read()
-        if ret:
-            self.height, self.width = frame.shape[:2]
-            # Update ROI for new dimensions
-            self.roi_x = self.width // 2 - 50
-            self.roi_y = self.height // 2 - 25
+        self.arv_camera.start_acquisition()
+        print("Acquisition started")
+
+        # Get actual frame dimensions from camera
+        self.width = self.arv_camera.get_region()[2]
+        self.height = self.arv_camera.get_region()[3]
+        print(f"Frame size: {self.width}x{self.height}")
+        self._held_buffer = None
+        # Update ROI for actual dimensions
+        self.roi_x = self.width // 2 - 50
+        self.roi_y = self.height // 2 - 25
 
     def read_frame(self):
-        ret, frame = self.cap.read()
-        if not ret:
+        buffer = self.stream.timeout_pop_buffer(1000)  # 1ms
+        if buffer is None:
             return None
-        return frame
+        if buffer.get_status() != Aravis.BufferStatus.SUCCESS:
+            self.stream.push_buffer(buffer)
+            return None
+        # Return previous buffer to pool before using new one
+        if self._held_buffer is not None:
+            self.stream.push_buffer(self._held_buffer)
+        self._held_buffer = buffer
+        # Zero-copy: numpy view directly into buffer memory
+        data = buffer.get_data()
+        return np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width)
 
     def process_frame(self, frame):
         # Get ROI
@@ -85,7 +129,7 @@ class RPMMeterGUI:
         h = min(self.roi_h, self.height - y)
 
         roi = frame[y:y+h, x:x+w]
-        gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        gray_roi = roi if len(roi.shape) == 2 else cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
 
         self.brightness = np.mean(gray_roi)
         is_dark = self.brightness < self.threshold
@@ -149,19 +193,21 @@ class RPMMeterGUI:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         cv2.putText(frame, f"Threshold: {self.threshold}", (10, 95),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        cv2.putText(frame, f"Exposure: {self.exposure_us/1000:.2f} ms", (10, 125),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
         status = "TAPE DETECTED" if self.in_dark_region else "Waiting..."
-        cv2.putText(frame, status, (10, 125),
+        cv2.putText(frame, status, (10, 155),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
         readings = len(self.time_deltas)
-        cv2.putText(frame, f"Readings: {readings}/{self.min_readings}", (10, 155),
+        cv2.putText(frame, f"Readings: {readings}/{self.min_readings}", (10, 185),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
-        cv2.putText(frame, f"Processing FPS: {self.fps:.1f}", (10, 185),
+        cv2.putText(frame, f"FPS: {self.fps:.1f}", (10, 215),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
 
-        cv2.putText(frame, "Q:Quit T/Y:Threshold WASD:Move +/-:Resize",
+        cv2.putText(frame, "Q:Quit  WASD:Move  +/-:Resize",
                     (10, 530), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
 
         return frame
@@ -199,70 +245,87 @@ class RPMMeterGUI:
 
         return frame
 
+    def _on_threshold_trackbar(self, val):
+        self.threshold = val
+
+    def _on_exposure_trackbar(self, val):
+        # Trackbar is in 0.1ms steps (100us), range 1-500 (0.1ms - 50ms)
+        exposure_us = max(100, val * 100)
+        self.set_exposure(exposure_us)
+
     def run(self):
         print("Starting RPM meter...")
-        print("Controls: Q=Quit, T/Y=Threshold, WASD=Move ROI, +/-=Resize")
+        print("Controls: Q=Quit, WASD=Move ROI, +/-=Resize")
 
         self.start_capture()
 
         cv2.namedWindow('RPM Meter', cv2.WINDOW_NORMAL)
         cv2.resizeWindow('RPM Meter', 960, 720)
 
+        # Trackbars for threshold and exposure
+        cv2.createTrackbar('Threshold', 'RPM Meter', self.threshold, 255,
+                           self._on_threshold_trackbar)
+        cv2.createTrackbar('Exposure (0.1ms)', 'RPM Meter',
+                           self.exposure_us // 100, 500,
+                           self._on_exposure_trackbar)
+
         try:
             while True:
                 frame = self.read_frame()
                 if frame is None:
-                    print("Failed to read frame")
-                    break
+                    continue
 
                 # Process EVERY frame for RPM detection
                 self.process_frame(frame)
                 self.frame_count += 1
 
-                # Calculate processing FPS every 60 frames
-                if self.frame_count % 60 == 0:
+                # Calculate processing FPS every 120 frames
+                if self.frame_count % 120 == 0:
                     now = time.perf_counter()
-                    self.fps = 60.0 / (now - self.fps_time)
+                    self.fps = 120.0 / (now - self.fps_time)
                     self.fps_time = now
 
-                # Only display every Nth frame to reduce display overhead
+                # Only display + handle input every Nth frame
                 if self.frame_count % self.display_every_n == 0:
-                    # Downscale for display
-                    display = cv2.resize(frame, (720, 540))
-                    # Scale ROI coordinates for display
-                    scale_x = 720 / self.width
-                    scale_y = 540 / self.height
+                    # Convert mono to BGR for colored overlays
+                    if len(frame.shape) == 2:
+                        display = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+                    else:
+                        display = frame.copy()
+                    scale_x = display.shape[1] / self.width
+                    scale_y = display.shape[0] / self.height
                     display = self.draw_overlay_scaled(display, scale_x, scale_y)
                     cv2.imshow('RPM Meter', display)
 
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord('q'):
-                    break
-                elif key == ord('t'):
-                    self.threshold = min(255, self.threshold + 5)
-                elif key == ord('y'):
-                    self.threshold = max(0, self.threshold - 5)
-                elif key == ord('w'):
-                    self.roi_y = max(0, self.roi_y - 20)
-                elif key == ord('s'):
-                    self.roi_y = min(self.height - self.roi_h, self.roi_y + 20)
-                elif key == ord('a'):
-                    self.roi_x = max(0, self.roi_x - 20)
-                elif key == ord('d'):
-                    self.roi_x = min(self.width - self.roi_w, self.roi_x + 20)
-                elif key == ord('+') or key == ord('='):
-                    self.roi_w = min(self.width, self.roi_w + 40)
-                    self.roi_h = min(self.height, self.roi_h + 20)
-                elif key == ord('-'):
-                    self.roi_w = max(40, self.roi_w - 40)
-                    self.roi_h = max(20, self.roi_h - 20)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord('q'):
+                        break
+                    elif key == ord('w'):
+                        self.roi_y = max(0, self.roi_y - 20)
+                    elif key == ord('s'):
+                        self.roi_y = min(self.height - self.roi_h, self.roi_y + 20)
+                    elif key == ord('a'):
+                        self.roi_x = max(0, self.roi_x - 20)
+                    elif key == ord('d'):
+                        self.roi_x = min(self.width - self.roi_w, self.roi_x + 20)
+                    elif key == ord('+') or key == ord('='):
+                        self.roi_w = min(self.width, self.roi_w + 40)
+                        self.roi_h = min(self.height, self.roi_h + 20)
+                    elif key == ord('-'):
+                        self.roi_w = max(40, self.roi_w - 40)
+                        self.roi_h = max(20, self.roi_h - 20)
 
         finally:
             self.stop()
 
     def stop(self):
-        if self.cap:
-            self.cap.release()
+        if hasattr(self, 'arv_camera') and self.arv_camera:
+            try:
+                self.arv_camera.stop_acquisition()
+            except Exception:
+                pass
+        self.arv_device = None
+        self.arv_camera = None
         cv2.destroyAllWindows()
         print(f"\nFinal RPM: {self.current_rpm:.1f}")
         print(f"Total frames: {self.frame_count}")
